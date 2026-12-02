@@ -1,5 +1,7 @@
 import os
 
+from celery.signals import worker_ready
+
 from celery_app.celeryapp import celery
 from diarization.processing import diarizationworker
 from diarization import logger
@@ -15,6 +17,14 @@ from identification.spkid_core import (
 AUDIO_FOLDER = "/opt/audio"
 
 
+@worker_ready.connect
+def _start_live_server(**kwargs):
+    """Engines that serve live sessions (Nemotron) start their websocket server with the worker."""
+    start = getattr(diarizationworker, "start_live_server", None)
+    if start is not None:
+        start()
+
+
 def _get_speaker_identifier():
     """Return the worker speaker identifier, or raise if speaker identification is disabled"""
     speaker_identifier = diarizationworker.speaker_identifier
@@ -23,8 +33,21 @@ def _get_speaker_identifier():
     return speaker_identifier
 
 
-@celery.task(name="diarization_task")
+def _progress_reporter(task, min_step=0.02):
+    """Publish the task progress (Celery state PROGRESS, meta {"progress": 0..1}), throttled."""
+    last = [-1.0]
+
+    def report(progress):
+        if progress - last[0] >= min_step or progress >= 1.0:
+            last[0] = progress
+            task.update_state(state="PROGRESS", meta={"progress": round(float(progress), 3)})
+
+    return report
+
+
+@celery.task(name="diarization_task", bind=True)
 def diarization_task(
+    self,
     file: str,
     speaker_count: int = None,
     max_speaker: int = None,
@@ -57,6 +80,7 @@ def diarization_task(
             speaker_count=speaker_count,
             max_speaker=max_speaker,
             speaker_names=speaker_names,
+            progress_callback=_progress_reporter(self),
         )
     except Exception as e:
         import traceback
